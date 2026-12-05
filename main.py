@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""news-image entrypoint: validate and copy the committed poster.
+"""news-image entrypoint: validate the poster and publish it.
 
-Reads entry.png next to this file, validates that it is a real
-1024x1024 PNG poster (magic bytes, IHDR dimensions and colour type,
-IEND trailer), then copies it byte-for-byte to
+Reads entry.png sitting next to this script, checks that it is a
+genuine 1024x1024 PNG (magic bytes, IHDR size and colour type, IHDR
+CRC, and a proper IEND trailer), then copies it byte-for-byte to
 $MAKEFUN_OUTPUT_DIR/entry.png (default /output/entry.png).
 
-Pure Python standard library only. Exit 0 on success, non-zero
-with a clear error message on bad input.
+Standard library only. Exits 0 on success and non-zero with a clear
+message on stderr when the input is not a valid poster.
 """
 
 import os
@@ -16,13 +16,16 @@ import sys
 import zlib
 from pathlib import Path
 
-PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
-EXPECTED_WIDTH = 1024
-EXPECTED_HEIGHT = 1024
-ACCEPTED_COLOUR_TYPES = {2, 3, 6}
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+WANTED_WIDTH = 1024
+WANTED_HEIGHT = 1024
+# Truecolour, palette and truecolour-with-alpha are all acceptable
+# for a poster; greyscale and other types are rejected.
+ALLOWED_COLOUR_TYPES = frozenset((2, 3, 6))
+MIN_PNG_SIZE = 8 + 12 + 13 + 4 + 12  # signature + IHDR + CRC + IEND
 
 
-def fail(message):
+def die(message):
     print(f"error: {message}", file=sys.stderr)
     return 1
 
@@ -32,60 +35,69 @@ def main():
     source = here / "entry.png"
 
     try:
-        data = source.read_bytes()
+        blob = source.read_bytes()
     except OSError as exc:
-        return fail(f"cannot read {source}: {exc}")
+        return die(f"cannot read {source}: {exc}")
 
-    if len(data) < 8 or data[:8] != PNG_MAGIC:
-        return fail("entry.png is not a PNG file (bad magic bytes)")
+    if len(blob) < len(PNG_SIGNATURE) or blob[:8] != PNG_SIGNATURE:
+        return die("entry.png is not a PNG file (bad magic bytes)")
 
-    if len(data) < 8 + 8 + 13 + 4:
-        return fail("entry.png is too short to contain an IHDR chunk")
+    if len(blob) < MIN_PNG_SIZE:
+        return die("entry.png is too short to hold an IHDR chunk and IEND")
 
-    ihdr_len = struct.unpack(">I", data[8:12])[0]
-    ihdr_type = data[12:16]
-    if ihdr_type != b"IHDR" or ihdr_len != 13:
-        return fail("first chunk is not a 13-byte IHDR chunk")
+    chunk_length = struct.unpack(">I", blob[8:12])[0]
+    chunk_type = blob[12:16]
+    if chunk_type != b"IHDR" or chunk_length != 13:
+        return die("first chunk is not a 13-byte IHDR chunk")
 
-    # CRC32 over the IHDR chunk type + data must match the stored CRC,
-    # so a corrupted header is rejected instead of silently copied.
-    stored_crc = struct.unpack(">I", data[29:33])[0]
-    actual_crc = zlib.crc32(data[12:29]) & 0xFFFFFFFF
-    if stored_crc != actual_crc:
-        return fail(
+    # The CRC stored after the IHDR data covers the chunk type plus
+    # its data; a corrupted header must be rejected, not copied.
+    stored_crc = struct.unpack(">I", blob[29:33])[0]
+    computed_crc = zlib.crc32(blob[12:29]) & 0xFFFFFFFF
+    if stored_crc != computed_crc:
+        return die(
             f"IHDR CRC mismatch: stored 0x{stored_crc:08x}, "
-            f"computed 0x{actual_crc:08x}"
+            f"computed 0x{computed_crc:08x}"
         )
 
-    width, height, bit_depth, colour_type = struct.unpack(
-        ">IIBB", data[16:26]
-    )
-    if width != EXPECTED_WIDTH or height != EXPECTED_HEIGHT:
-        return fail(
+    width, height, bit_depth, colour_type = struct.unpack(">IIBB", blob[16:26])
+    if width != WANTED_WIDTH or height != WANTED_HEIGHT:
+        return die(
             f"IHDR dimensions are {width}x{height}, "
-            f"expected {EXPECTED_WIDTH}x{EXPECTED_HEIGHT}"
+            f"expected {WANTED_WIDTH}x{WANTED_HEIGHT}"
         )
-    if colour_type not in ACCEPTED_COLOUR_TYPES:
-        return fail(
+    if colour_type not in ALLOWED_COLOUR_TYPES:
+        return die(
             f"IHDR colour type is {colour_type}, "
-            f"expected one of {sorted(ACCEPTED_COLOUR_TYPES)}"
+            f"expected one of {sorted(ALLOWED_COLOUR_TYPES)}"
         )
+    if bit_depth != 8:
+        return die(f"IHDR bit depth is {bit_depth}, expected 8")
 
-    if len(data) < 12 or data[-12:-8] != b"\x00\x00\x00\x00":
-        return fail("entry.png has no proper IEND trailer")
-    if data[-8:-4] != b"IEND":
-        return fail("entry.png has no proper IEND trailer")
+    if len(blob) < 12 or blob[-12:-8] != b"\x00\x00\x00\x00":
+        return die("entry.png has no proper IEND trailer")
+    if blob[-8:-4] != b"IEND":
+        return die("entry.png has no proper IEND trailer")
+    # The IEND chunk has a fixed CRC (crc32 of the four bytes "IEND");
+    # checking it catches a truncated or corrupted trailer.
+    iend_stored_crc = struct.unpack(">I", blob[-4:])[0]
+    iend_computed_crc = zlib.crc32(b"IEND") & 0xFFFFFFFF
+    if iend_stored_crc != iend_computed_crc:
+        return die(
+            f"IEND CRC mismatch: stored 0x{iend_stored_crc:08x}, "
+            f"computed 0x{iend_computed_crc:08x}"
+        )
 
     output_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
-    output_path = Path(output_dir) / "entry.png"
+    target = Path(output_dir) / "entry.png"
     try:
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_bytes(data)
-        os.chmod(output_path, 0o644)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(blob)
+        os.chmod(target, 0o644)
     except OSError as exc:
-        return fail(f"cannot write {output_path}: {exc}")
+        return die(f"cannot write {target}: {exc}")
 
-    print(f"wrote {output_path} ({len(data)} bytes, {width}x{height})")
+    print(f"wrote {target} ({len(blob)} bytes, {width}x{height})")
     return 0
 
 
